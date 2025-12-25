@@ -1,0 +1,27 @@
+[package]
+name = "rendershader"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+aargvark = "0.9"
+async-tempfile = "0.7.0"
+bytemuck = "1"
+flowcontrol = "0.2"
+glam = { version = "0.30.9", features = ["bytemuck"] }
+loga = "0.5"
+tempfile = "3.24.0"
+tokio = { version = "1", features = [
+    "rt",
+    "macros",
+    "fs",
+    "process",
+    "io-util",
+] }
+wgpu = { version = "27", features = ["glsl"] }
+
+[build-dependencies]
+wgsl_bindgen = "0.21"
+
+[lints.clippy]
+all = "allow"

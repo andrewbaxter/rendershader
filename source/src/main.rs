@@ -13,16 +13,15 @@ use {
     },
     std::{
         path::PathBuf,
+        process::Stdio,
         sync::mpsc,
     },
     tokio::{
         fs::{
-            File,
             read_to_string,
         },
         io::AsyncWriteExt,
         process::Command,
-        task::spawn_blocking,
     },
     wgpu::{
         ShaderModuleDescriptor,
@@ -39,11 +38,17 @@ async fn main() {
 
         #[derive(Aargvark)]
         struct Args {
+            #[vark(flag = "--input")]
             input: PathBuf,
+            #[vark(flag = "--width")]
             width: usize,
+            #[vark(flag = "--height")]
             height: usize,
+            #[vark(flag = "--duration")]
             duration: f32,
+            #[vark(flag = "--fps")]
             fps: f32,
+            #[vark(flag = "--output")]
             output: PathBuf,
             multisample: Option<usize>,
         }
@@ -172,27 +177,37 @@ async fn main() {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
+        // Start background ffmpeg
+        let mut ffmpeg_args = Command::new("ffmpeg");
+
+        //. ffmpeg_args.arg("-r").arg(args.fps.to_string());
+        ffmpeg_args.arg("-f").arg("rawvideo");
+        if !cfg!(target_endian = "little") {
+            panic!();
+        }
+        ffmpeg_args.arg("-pixel_format").arg("rgbaf16le");
+        ffmpeg_args.arg("-framerate").arg(args.fps.to_string());
+        ffmpeg_args.arg("-video_size").arg(&format!("{}x{}", internal_width, internal_height));
+        ffmpeg_args.arg("-i").arg("-");
+        ffmpeg_args.arg("-threads").arg("0");
+        ffmpeg_args.arg("-preset").arg("fast");
+        ffmpeg_args.arg("-y");
+        ffmpeg_args.arg("-pixel_format").arg("yuv420p");
+        ffmpeg_args.arg("-crf").arg("21");
+
+        //. ffmpeg_args.arg("-filter:v").arg(format!("scale={}:{},vflip", args.width, args.height));
+        ffmpeg_args.arg("-filter:v").arg(format!("vflip"));
+        ffmpeg_args.arg(&args.output);
+        ffmpeg_args.stdin(Stdio::piped());
+        let mut ffmpeg =
+            ffmpeg_args
+                .spawn()
+                .context_with("Error spawning ffmpeg to encode video", ea!(command = ffmpeg_args.dbg_str()))?;
+        let mut ffmpeg_in = ffmpeg.stdin.take().unwrap();
+
         // Render
-        let output_parent =
-            args
-                .output
-                .canonicalize()
-                .context("Invalid output path")?
-                .parent()
-                .context("Specified output path has no parent directory")?
-                .to_path_buf();
-        let mut out =
-            spawn_blocking(move || tempfile::Builder::new().make_in(output_parent, |path| {
-                tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
-                    File::create_new(path).await
-                })
-            }))
-                .await
-                .context("Error awaiting tempfile creation")?
-                .context("Error creating temp file for raw output in output directory")?;
-        let out_tx = out.as_file_mut();
         let frames = (args.duration * args.fps).ceil() as usize;
-        let mut output_buf = Vec::<u8>::with_capacity(stride * internal_height);
+        let mut output_frame_buf = Vec::<u8>::with_capacity(stride * internal_height);
         for f in 0 .. frames {
             queue.write_buffer(&buf_uniform_time, 0, bytemuck::cast_slice(&[(f as f32) / args.fps]));
             let mut command_encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
@@ -254,51 +269,20 @@ async fn main() {
             buffer_slice.map_async(wgpu::MapMode::Read, move |r| frame_tx.send(r).unwrap());
             device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
             frame_rx.recv().unwrap().context("Error reading buffer from gpu")?;
-            output_buf.clear();
+            output_frame_buf.clear();
             {
                 let view = buffer_slice.get_mapped_range();
                 for row in view.chunks_exact(row_size_bytes) {
-                    output_buf.extend_from_slice(&row[0 .. row_size_bytes]);
+                    output_frame_buf.extend_from_slice(&row[0 .. row_size_bytes]);
                 }
             }
-            out_tx.write_all(&output_buf).await.context("Error writing frame to temp file")?;
+            ffmpeg_in.write_all(&output_frame_buf).await.context("Error writing frame to temp file")?;
             output_buf_gpu.unmap();
         }
-        out_tx.flush().await.context("Error flushing raw frame temp data")?;
+        ffmpeg_in.flush().await.context("Error flushing raw frame temp data")?;
+        drop(ffmpeg_in);
 
-        // Encode
-        //
-        // Note: Originally we were streaming into this, but got ffmpeg frame_size errors.
-        // I didn't dig in, but it sounds like maybe (?) ffmpeg does a single `read` call
-        // and expects its buffer to be filled, and doesn't retry if there are smaller
-        // reads, and rust chunks to 65536 bytes.
-        //
-        // So now we write to a temp file then convert + delete...
-        let mut ffmpeg_args = Command::new("ffmpeg");
-
-        //. ffmpeg_args.arg("-r").arg(args.fps.to_string());
-        ffmpeg_args.arg("-f").arg("rawvideo");
-        if !cfg!(target_endian = "little") {
-            panic!();
-        }
-        ffmpeg_args.arg("-pixel_format").arg("rgbaf16le");
-        ffmpeg_args.arg("-framerate").arg(args.fps.to_string());
-        ffmpeg_args.arg("-video_size").arg(&format!("{}x{}", internal_width, internal_height));
-        ffmpeg_args.arg("-i").arg(out.path());
-        ffmpeg_args.arg("-threads").arg("0");
-        ffmpeg_args.arg("-preset").arg("fast");
-        ffmpeg_args.arg("-y");
-        ffmpeg_args.arg("-pixel_format").arg("yuv420p");
-        ffmpeg_args.arg("-crf").arg("21");
-
-        //. ffmpeg_args.arg("-filter:v").arg(format!("scale={}:{},vflip", args.width, args.height));
-        ffmpeg_args.arg("-filter:v").arg(format!("vflip"));
-        ffmpeg_args.arg(&args.output);
-        eprintln!("running {}", ffmpeg_args.dbg_str());
-        let mut ffmpeg =
-            ffmpeg_args
-                .spawn()
-                .context_with("Error spawning ffmpeg to encode video", ea!(command = ffmpeg_args.dbg_str()))?;
+        // Wait for ffmpeg to finish
         let res = ffmpeg.wait().await.context_with("ffmpeg failed with error", ea!(command = ffmpeg_args.dbg_str()))?;
         if !res.success() {
             return Err(loga::err(format!("ffmpeg exited with bad code: {:?}", res)));

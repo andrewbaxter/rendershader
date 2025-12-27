@@ -1289,6 +1289,7 @@ dependencies = [
  "flowcontrol",
  "glam",
  "loga",
+ "regex",
  "tokio",
  "wgpu",
  "wgsl_bindgen",

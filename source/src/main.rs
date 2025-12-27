@@ -50,15 +50,9 @@ async fn main() {
             fps: f32,
             #[vark(flag = "--output")]
             output: PathBuf,
-            multisample: Option<usize>,
         }
 
         let args = vark::<Args>();
-        if args.multisample == Some(0) {
-            return Err(loga::err("Multisample must be >= 1 if specified"));
-        }
-        let internal_width = args.width * args.multisample.unwrap_or(1);
-        let internal_height = args.height * args.multisample.unwrap_or(1);
 
         // Prep rendering
         let (device, queue) =
@@ -79,8 +73,8 @@ async fn main() {
         let render_target = device.create_texture(&wgpu::TextureDescriptor {
             label: None,
             size: wgpu::Extent3d {
-                width: internal_width as u32,
-                height: internal_height as u32,
+                width: args.width as u32,
+                height: args.height as u32,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -104,6 +98,25 @@ async fn main() {
                         let source = read_to_string(&args.input).await.context("Error reading input shader")?;
                         match args.input.extension().map(|x| x.as_encoded_bytes()) {
                             Some(b"glsl") | Some(b"frag") => {
+                                let mut source = source;
+                                if let Some(source0) = source.strip_prefix("#version 300 es\n") {
+                                    // Hack to make 300 es glsl shader good enough to use with wgpu/naga
+                                    let mut binding_count = 0;
+                                    source =
+                                        regex::Regex::new("(?m)^uniform ")
+                                            .unwrap()
+                                            .replace_all(&source0, |caps: &regex::Captures| {
+                                                let out =
+                                                    format!(
+                                                        "layout (binding={}) {}",
+                                                        binding_count,
+                                                        caps.get_match().as_str()
+                                                    );
+                                                binding_count += 1;
+                                                return out;
+                                            })
+                                            .to_string();
+                                }
                                 wgpu::ShaderSource::Glsl {
                                     stage: wgpu::naga::ShaderStage::Fragment,
                                     defines: &[],
@@ -136,11 +149,11 @@ async fn main() {
             multiview: None,
             cache: None,
         });
-        let stride = internal_width * 8;
+        let stride = args.width * 8;
         let row_size_bytes = stride.next_multiple_of(256);
         let output_buf_gpu = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Download frame result"),
-            size: (row_size_bytes * internal_height) as u64,
+            size: (row_size_bytes * args.height) as u64,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
@@ -168,7 +181,7 @@ async fn main() {
         }
         let buf_uniform_reso = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Resolution"),
-            contents: bytemuck::cast_slice(&[glam::vec2(internal_width as f32, internal_height as f32)]),
+            contents: bytemuck::cast_slice(&[glam::vec2(args.width as f32, args.height as f32)]),
             usage: wgpu::BufferUsages::UNIFORM,
         });
         let buf_uniform_time = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -187,16 +200,14 @@ async fn main() {
         }
         ffmpeg_args.arg("-pixel_format").arg("rgbaf16le");
         ffmpeg_args.arg("-framerate").arg(args.fps.to_string());
-        ffmpeg_args.arg("-video_size").arg(&format!("{}x{}", internal_width, internal_height));
+        ffmpeg_args.arg("-video_size").arg(&format!("{}x{}", args.width, args.height));
         ffmpeg_args.arg("-i").arg("-");
         ffmpeg_args.arg("-threads").arg("0");
         ffmpeg_args.arg("-preset").arg("fast");
         ffmpeg_args.arg("-y");
         ffmpeg_args.arg("-pixel_format").arg("yuv420p");
-        ffmpeg_args.arg("-crf").arg("21");
-
-        //. ffmpeg_args.arg("-filter:v").arg(format!("scale={}:{},vflip", args.width, args.height));
-        ffmpeg_args.arg("-filter:v").arg(format!("vflip"));
+        ffmpeg_args.arg("-crf").arg("18");
+        ffmpeg_args.arg("-filter:v").arg("vflip");
         ffmpeg_args.arg(&args.output);
         ffmpeg_args.stdin(Stdio::piped());
         let mut ffmpeg =
@@ -207,7 +218,7 @@ async fn main() {
 
         // Render
         let frames = (args.duration * args.fps).ceil() as usize;
-        let mut output_frame_buf = Vec::<u8>::with_capacity(stride * internal_height);
+        let mut output_frame_buf = Vec::<u8>::with_capacity(stride * args.height);
         for f in 0 .. frames {
             queue.write_buffer(&buf_uniform_time, 0, bytemuck::cast_slice(&[(f as f32) / args.fps]));
             let mut command_encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
@@ -254,12 +265,12 @@ async fn main() {
                     layout: wgpu::TexelCopyBufferLayout {
                         offset: 0,
                         bytes_per_row: Some(row_size_bytes as u32),
-                        rows_per_image: Some(internal_height as u32),
+                        rows_per_image: Some(args.height as u32),
                     },
                 },
                 wgpu::Extent3d {
-                    width: internal_width as u32,
-                    height: internal_height as u32,
+                    width: args.width as u32,
+                    height: args.height as u32,
                     depth_or_array_layers: 1,
                 },
             );
